@@ -14,6 +14,11 @@ local Claudius = {}
 -- Session counters shown on the Home page.
 Claudius.stats = { startedAt = os.clock(), blocks = 0, m1s = 0, punishes = 0, cancels = 0, stops = 0, hits = 0, damage = 0 }
 
+-- Competitive state: the duel target, the match tally and what each opponent has shown.
+Claudius.duel = { target = nil }
+Claudius.match = { dealt = 0, landed = 0, kos = 0, deaths = 0, streak = 0, best = 0, alive = true, health = setmetatable({}, { __mode = "k" }) }
+Claudius.scout = setmetatable({}, { __mode = "k" })
+
 -- Constants.
 local BLOCK_KEY = Enum.KeyCode.F
 local TOGGLE_KEY = Enum.KeyCode.RightShift
@@ -71,11 +76,16 @@ local TOGGLE_BINDS = {
 	{ setting = "catchEnabled", key = "keySideDashM1", title = "Side Dash M1" },
 	{ setting = "bdcCatch", key = "keyBackdashM1", title = "Backdash Cancel M1" },
 	{ setting = "autoEvasive", key = "keyEvasive", title = "Auto Evasive" },
+	{ setting = "whiffPunish", key = "keyWhiffPunish", title = "Whiff Punish" },
+	{ setting = "clutch", key = "keyClutch", title = "Clutch Mode" },
+	{ setting = "pressure", key = "keyPressure", title = "Ragdoll Pressure" },
+	{ setting = "crowdEscape", key = "keyCrowd", title = "Crowd Escape" },
 	{ setting = "punishBlock", key = "keyPunishBlock", title = "Punish M1" },
 	{ setting = "punishConsec", key = "keyPunishConsec", title = "Punish Consec" },
 	{ setting = "sideBoost", key = "keySideBoost", title = "Side Dash Boost" },
 	{ setting = "gapClose", key = "keyGapClose", title = "Gap Closer" },
 	{ setting = "lockOn", key = "keyLockOn", title = "Lock-On" },
+	{ setting = "duelFocus", key = "keyDuelFocus", title = "Duel Focus" },
 }
 -- Swings at or under this length count as M1s for Punish Blocked M1.
 local M1_MAX_LENGTH = 1.0
@@ -186,6 +196,17 @@ local Settings = {
 	punishRate = 100,
 	shoveRate = 100,
 	evasiveChance = 100,
+	whiffPunish = false,
+	whiffRate = 100,
+	clutch = false,
+	clutchHp = 30,
+	pressure = false,
+	pressureRate = 100,
+	pressureRange = 14,
+	crowdEscape = false,
+	crowdCount = 2,
+	crowdRate = 100,
+	gapCooldown = false,
 	blockFull = true,
 	broadDetect = true,
 	m1Method = "Remote+Mobile",
@@ -261,6 +282,10 @@ local Settings = {
 	keySideDashM1 = "None",
 	keyBackdashM1 = "None",
 	keyEvasive = "None",
+	keyWhiffPunish = "None",
+	keyClutch = "None",
+	keyPressure = "None",
+	keyCrowd = "None",
 	keyPunishBlock = "None",
 	keyPunishConsec = "None",
 	keySideBoost = "None",
@@ -322,6 +347,12 @@ local Settings = {
 	dashCooldown = 2,
 	noEffects = false,
 	antiAfk = true,
+	duelFocus = false,
+	keyDuelFocus = "None",
+	duelRange = 60,
+	matchTrack = true,
+	koPopup = true,
+	scout = true,
 }
 
 ---Connect a signal and track it for detach.
@@ -433,7 +464,7 @@ end
 ---@param rate number 0 to 100
 ---@return boolean
 function Claudius.roll(rate)
-	if rate >= 100 then
+	if Claudius.clutchOn or rate >= 100 then
 		return true
 	end
 
@@ -445,6 +476,10 @@ end
 ---@param maximum number Slop at 0%.
 ---@return number
 function Claudius.slop(rate, maximum)
+	if Claudius.clutchOn then
+		return 0
+	end
+
 	return (1 - math.clamp(rate, 0, 100) / 100) * maximum * math.random()
 end
 
@@ -564,6 +599,12 @@ end
 ---@param character Model
 ---@return boolean
 local function isIgnored(character)
+	-- With duel focus on, everyone but the duel target is ignored.
+	local focus = Claudius.duel.target
+	if Settings.duelFocus and focus and character ~= focus then
+		return true
+	end
+
 	local player = playersService:GetPlayerFromCharacter(character)
 	if player and Settings["wl_" .. player.Name] then
 		return true
@@ -1479,6 +1520,10 @@ end
 local function onDashTrack(ctx)
 	Claudius.dashSeen[ctx.root] = os.clock()
 	local kind = ctx.kind
+	if not ctx.scouted then
+		ctx.scouted = true
+		Claudius.scoutNote(ctx.root, kind)
+	end
 	local enabled, range
 	if kind == "BACK" then
 		enabled, range = Settings.bdcCatch, Settings.bdcRange
@@ -1497,12 +1542,20 @@ local function onDashTrack(ctx)
 	-- can register on either side of the dash animation, so check both orders.
 	local cancel = false
 	local cancelFrom = nil
+	local waitUntil = nil
 	if kind == "BACK" then
 		local now = os.clock()
 		local swing = Bot.swings[ctx.root]
 		if swing and now - swing.at <= math.min(swing.length, 5) + Settings.bdcWindow then
 			cancel = true
 			cancelFrom = swing.kind
+
+			-- The cancelled move still plays out: hold the M1 until its hit frame and a short
+			-- active window have passed, so we never drop block into it. The M1 itself is sent
+			-- early by half a ping plus its startup so it lands right as the move is done.
+			local data = moveData[swing.moveKey or "0"]
+			local playEnd = math.min(data and data.hit and (data.hit + 0.15) or swing.length, 1.2)
+			waitUntil = swing.at + playEnd - (getLead() / 2 + Settings.catchOffset)
 		end
 
 		if labRun ~= nil and ctx.character == labDummy then
@@ -1517,6 +1570,7 @@ local function onDashTrack(ctx)
 		end
 
 		Bot.backs[ctx.root] = nil
+		Claudius.stats.cancels += 1
 		Claudius.timeLog(string.format("backdash cancel from %s, d=%d", cancelFrom or "lab", ctx.distance))
 	end
 
@@ -1529,6 +1583,7 @@ local function onDashTrack(ctx)
 		fired = false,
 		bdc = cancel,
 		bdcFrom = cancelFrom,
+		waitUntil = waitUntil,
 	}
 
 	-- The rate decides how often we react and how late we are when we do.
@@ -1560,7 +1615,7 @@ local function onDashTrack(ctx)
 	end
 
 	-- Already inside reach: M1 now instead of waiting for the next frame.
-	if kind ~= "FRONT" and Settings.catchSmart and entry.rolled and entry.slop < 0.02 then
+	if kind ~= "FRONT" and Settings.catchSmart and entry.rolled and entry.slop < 0.02 and (not entry.bdc or os.clock() >= (entry.waitUntil or 0)) then
 		local reach = kind == "BACK" and Settings.bdcReach or Settings.catchReach
 		local autoM1 = (kind == "BACK" and Settings.bdcCatch) or (kind ~= "BACK" and Settings.catchEnabled)
 		local flat = Vector3.new(ctx.offset.X, 0, ctx.offset.Z).Magnitude
@@ -1575,6 +1630,9 @@ local function onDashTrack(ctx)
 			entry.fired = true
 			if Settings.catchFace then
 				updateLock(myRoot, true)
+			end
+			if entry.bdc then
+				Claudius.dropBlock()
 			end
 			clickM1(string.format("%s dash d=%d (instant)", kind, flat))
 			Claudius.timeLog(string.format("%s M1 sent instantly, d=%.1f", entry.bdc and "BDC" or kind, flat))
@@ -1798,6 +1856,12 @@ function Claudius.updateDashes()
 		local distance = (entry.root.Position - myRoot.Position).Magnitude
 		local elapsed = os.clock() - entry.startedAt + entry.t0
 		local ended = not entry.root.Parent or trackEnded(track, elapsed)
+
+		-- A cancel M1 waits for their move to finish, so keep watching after the dash stops.
+		if ended and entry.bdc and not entry.fired and entry.root.Parent and os.clock() < (entry.waitUntil or 0) + 0.3 then
+			ended = false
+		end
+
 		if ended or distance > entry.range * 1.5 then
 			if ended and elapsed < 0.1 then
 				log("dash track ended instantly; IsPlaying may be unreliable")
@@ -1983,7 +2047,7 @@ function Claudius.updateDashes()
 
 		-- Smart timing fires as soon as they are, or will be when the M1 lands,
 		-- inside hit reach. A target already inside reach gets hit at once.
-		local autoM1 = ((entry.kind == "BACK" and Settings.bdcCatch) or (entry.kind ~= "BACK" and Settings.catchEnabled)) and entry.rolled and os.clock() >= entry.notBefore
+		local autoM1 = ((entry.kind == "BACK" and Settings.bdcCatch) or (entry.kind ~= "BACK" and Settings.catchEnabled)) and entry.rolled and os.clock() >= entry.notBefore and os.clock() >= (entry.waitUntil or 0)
 		local timeOk = Settings.catchSmart or remaining <= lead
 		local interceptTime = Settings.dashPredictor and Bot.pathIntercept(flatOffset, relativeVelocity, remainingDash, reach + armBonus) or nil
 		local inReach = flatDistance <= reach or predictedDistance <= reach or (interceptTime ~= nil and interceptTime <= math.max(lookahead, 0))
@@ -2376,7 +2440,8 @@ function Claudius.onThreatTrack(ctx)
 	-- dash right after one reads as a backdash cancel. Hit reactions are not moves.
 	local isMove = now - (enemyHurtAt[humanoid] or 0) >= 0.3 and not ctx.character:FindFirstChild("Ragdoll")
 	if isMove then
-		Bot.swings[ctx.root] = { at = now, length = ctx.track.Length, kind = ctx.kind }
+		Bot.swings[ctx.root] = { at = now, length = ctx.track.Length, kind = ctx.kind, moveKey = ctx.id or "0" }
+		Claudius.scoutNote(ctx.root, ctx.kind)
 	end
 
 	-- Back dash first, move right after: still a backdash cancel.
@@ -2479,7 +2544,7 @@ function Claudius.onThreatTrack(ctx)
 	end
 
 	if ctx.kind == "BARRAGE" and Settings.consecBlock and ctx.distance <= Settings.consecRange then
-		if math.random() * 100 < Settings.consecChance and holdBlock() then
+		if (Claudius.clutchOn or math.random() * 100 < Settings.consecChance) and holdBlock() then
 			entry.holding = true
 			entry.handled = true
 			log("consec: holding block")
@@ -2558,6 +2623,18 @@ function Claudius.updateThreats()
 		Claudius.bindHealth(myHumanoid)
 	end
 
+	-- Clutch Mode: at low health every rate goes to 100% and nothing reacts late.
+	local clutch = false
+	if Settings.clutch and myHumanoid and myHumanoid.Health > 0 and myHumanoid.MaxHealth > 0 then
+		clutch = myHumanoid.Health / myHumanoid.MaxHealth * 100 <= Settings.clutchHp
+	end
+
+	if clutch ~= (Claudius.clutchOn or false) then
+		Claudius.clutchOn = clutch
+		Claudius.feed(clutch and "Clutch mode on" or "Clutch mode off", clutch and COLORS.bad or COLORS.dim)
+		Claudius.timeLog(clutch and "clutch mode: on, every rate at 100%" or "clutch mode: off")
+	end
+
 	-- Lead the reaction by our setting plus half the ping.
 	local lead = Settings.blockLead + Claudius.effectivePing() / 2000
 
@@ -2571,7 +2648,7 @@ function Claudius.updateThreats()
 			end
 
 			-- They cancelled the move early: do not stay stuck in block for the rest of it.
-			if entry.blockEnd and blockUntil == entry.blockEnd and (entry.length or 0) > 0 and elapsed < entry.length - 0.12 and not entry.hitUs then
+			if entry.blockEnd and blockUntil == entry.blockEnd and (entry.length or 0) > 0 and elapsed < entry.length - 0.12 and not entry.hitUs and os.clock() - (Claudius.dashSeen[entry.root] or -9) > 0.6 then
 				local keep = os.clock() + math.max(Settings.blockTail * 0.5, 0.1)
 				local chained = false
 				for otherTrack, other in pairs(moves) do
@@ -2591,10 +2668,23 @@ function Claudius.updateThreats()
 				end
 			end
 
+			-- Whiff Punish: the move ended without landing on us, so they sit in endlag.
+			if Settings.whiffPunish and not entry.punish and not entry.hitUs and entry.threat and entry.root.Parent
+				and (entry.kind == "ATTACK" or entry.kind == "UPPERCUT" or entry.kind == "SHOVE")
+				and os.clock() - (Claudius.dashSeen[entry.root] or -9) > 0.6 and Claudius.roll(Settings.whiffRate) then
+				armPunish(entry, "whiff")
+			end
+
 			-- Late fallback for swings whose end could not be predicted.
 			if entry.punish and not entry.punishFired then
-				entry.punishUntil = 0
-				firePunish(entry, "move ended")
+				-- A dash around the end is a backdash cancel: the move still lands, so hold the punish.
+				if os.clock() - (Claudius.dashSeen[entry.root] or -9) < 0.6 then
+					entry.punishFired = true
+					log("punish skipped: they dashed out of the move")
+				else
+					entry.punishUntil = 0
+					firePunish(entry, "move ended")
+				end
 			end
 
 			if entry.root.Parent and not entry.hitUs then
@@ -2760,6 +2850,79 @@ function Claudius.updateWakeup()
 		requestBlock(Settings.wakeupTime)
 		Claudius.timeLog("wakeup block")
 	end
+end
+
+---Dash out when several enemies are swinging at us at once.
+function Claudius.updateCrowd()
+	if not Settings.crowdEscape then
+		return
+	end
+
+	local now = os.clock()
+	if now < (Claudius.crowdUntil or 0) then
+		return
+	end
+
+	local roots, count = {}, 0
+	for _, entry in pairs(moves) do
+		if entry.threat and not entry.hitUs and entry.root.Parent and not roots[entry.root] then
+			roots[entry.root] = true
+			count += 1
+		end
+	end
+
+	if count < Settings.crowdCount then
+		return
+	end
+
+	Claudius.crowdUntil = now + 0.5
+	if Claudius.roll(Settings.crowdRate) and Claudius.pressEvasive() then
+		Claudius.crowdUntil = now + 2.5
+		Claudius.timeLog(string.format("crowd escape: %d enemies swinging", count))
+		Claudius.feed(string.format("Crowd escape (%d)", count), COLORS.warn)
+	end
+end
+
+---M1 the nearest enemy while they are knocked down and in reach, to keep the combo going.
+function Claudius.updatePressure()
+	if not Settings.pressure then
+		return
+	end
+
+	local character, myRoot, humanoid = getMe()
+	if not character or not myRoot or not humanoid or humanoid.Health <= 0 or isRagdolled(character, humanoid) then
+		return
+	end
+
+	-- Never fight our own block or M1, and keep safe mode safe.
+	local now = os.clock()
+	if now < (Claudius.pressureAt or 0) or now - (Claudius.lastM1At or 0) < 0.35 then
+		return
+	end
+
+	if blockDown or heldBlocks > 0 or now < blockUntil or (Settings.lowHealthSafe and Claudius.lowHealth()) then
+		return
+	end
+
+	-- Only the nearest enemy counts, so we never swing at someone else's knockdown.
+	local targetRoot = getNearestTarget(myRoot, Settings.pressureRange)
+	local targetHumanoid = targetRoot and targetRoot.Parent and targetRoot.Parent:FindFirstChildOfClass("Humanoid")
+	if not targetHumanoid or not isRagdolled(targetRoot.Parent, targetHumanoid) then
+		return
+	end
+
+	Claudius.pressureAt = now + 0.45
+	if not Claudius.roll(Settings.pressureRate) then
+		return
+	end
+
+	if Settings.catchFace then
+		startLock(targetRoot, true)
+		updateLock(myRoot, true)
+	end
+
+	clickM1("pressure")
+	Claudius.timeLog(string.format("ragdoll pressure M1, d=%.1f", (targetRoot.Position - myRoot.Position).Magnitude))
 end
 
 ---Handle one of our own animation tracks: grace window, learning and tech trigger.
@@ -3832,13 +3995,6 @@ local function applyTheme(name)
 	end
 end
 
----Whether a setting is pinned to the Home page.
----@param key string
----@return boolean
-local function isFavorite(key)
-	return (",%s,"):format(Settings.favorites):find("," .. key .. ",", 1, true) ~= nil
-end
-
 ---Update the changed dot and the pin of every row copy of a setting.
 ---@param key string
 local function refreshDecor(key)
@@ -3848,12 +4004,10 @@ local function refreshDecor(key)
 	end
 
 	local modified = Settings[key] ~= defaultOf(key)
-	local pinned = isFavorite(key)
 	for index = #list, 1, -1 do
 		local entry = list[index]
 		if entry.anchor.Parent then
 			entry.dot.Visible = modified
-			entry.pin.BackgroundTransparency = pinned and 0 or 1
 		else
 			table.remove(list, index)
 		end
@@ -3886,30 +4040,7 @@ local function register(key, refresh, anchor)
 	end
 end
 
----Pin a setting to the Home page or take it off again.
----@param key string
----@param title string
-local function toggleFavorite(key, title)
-	local parts = {}
-	local found = false
-	for entry in Settings.favorites:gmatch("[^,]+") do
-		if entry == key then
-			found = true
-		else
-			table.insert(parts, entry)
-		end
-	end
-
-	if not found then
-		table.insert(parts, key)
-	end
-
-	Settings.favorites = table.concat(parts, ",")
-	refreshDecor(key)
-	notify(title .. (found and " unpinned" or " pinned to Home"), "dim")
-end
-
----Add the changed from default dot and the pin diamond to a setting row.
+---Add the changed from default dot to a setting row.
 ---@param row Frame
 ---@param key string
 ---@param title string
@@ -3927,30 +4058,8 @@ local function decorateRow(row, key, title)
 	themeBind(dot, "BackgroundColor3")
 	corner(dot, 2)
 
-	local hit = newInstance("TextButton", {
-		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.fromScale(1, 0.5),
-		Size = UDim2.fromOffset(16, 16),
-		BackgroundTransparency = 1,
-		Text = "",
-		AutoButtonColor = false,
-	}, row.Body.Title)
-	local pin = newInstance("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(7, 7),
-		Rotation = 45,
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-	}, hit)
-	themeBind(pin, "BackgroundColor3")
-	newInstance("UIStroke", { Color = COLORS.dim, Transparency = 0.3, Thickness = 1 }, pin)
-	connect(hit.MouseButton1Click, function()
-		toggleFavorite(key, title)
-	end)
-
 	UI.decor[key] = UI.decor[key] or {}
-	table.insert(UI.decor[key], { anchor = row, dot = dot, pin = pin })
+	table.insert(UI.decor[key], { anchor = row, dot = dot })
 	refreshDecor(key)
 end
 
@@ -4810,12 +4919,6 @@ end
 ---Update the status HUD, menu scale and accent theme.
 ---@param delta number
 function Claudius.updateHud(delta)
-	Claudius.updateHome(delta)
-
-	if UI.refreshFavorites and UI.favApplied ~= Settings.favorites then
-		UI.refreshFavorites()
-	end
-
 	if UI.scale and UI.lastScale ~= Settings.uiScale then
 		UI.lastScale = Settings.uiScale
 		if UI.open then
@@ -5039,252 +5142,6 @@ local function removeEsp(player)
 	end
 end
 
----Build the Timing, Visuals, Whitelist, Misc and Debug pages.
----@param content Frame
----@param sidebar Frame
-local function buildSecondaryPages(content, sidebar)
-	-- Timing.
-	local timingPage = addPage("Timing", 3, content, sidebar)
-
-	local blockTiming = addSection(timingPage, "Block Timing")
-	addCycle(blockTiming, "Block After", "Auto learns it, Ping waits your average ping", "blockAfterMode", { "Auto", "Ping", "Fixed" })
-	addSlider(blockTiming, "Fixed Block After", "Used when Block After is Fixed", "blockAfter", 0, 0.4, 0.01, "s")
-	addCycle(blockTiming, "Hold", "Auto holds through the whole move", "blockHoldMode", { "Auto", "Fixed" })
-	addSlider(blockTiming, "Hold Time", "Minimum time F is held, fixed hold length", "blockHold", 0.1, 1, 0.05, "s")
-	addSlider(blockTiming, "Chain Tail", "Extra hold after a move", "blockTail", 0, 0.6, 0.05, "s")
-	addInfo(blockTiming, "Avg Ping", function()
-		return string.format("%d ms", math.floor(pingAverage or getPing()))
-	end)
-
-	local dashTiming = addSection(timingPage, "Dash Timing")
-	addSwitch(dashTiming, "Smart Timing", "Predict arrival, skip fixed delays", "catchSmart")
-	addSlider(dashTiming, "Timing Offset", "Fire earlier (+) or later (-)", "catchOffset", -0.15, 0.25, 0.01, "s")
-	addSlider(dashTiming, "Hit Reach", "Side dash M1 only fires inside this", "catchReach", 4, 30, 1, " studs")
-	addSlider(dashTiming, "Backdash Reach", "Backdash cancel M1 only fires inside this", "bdcReach", 4, 30, 1, " studs")
-	addSlider(dashTiming, "Front Chain Tail", "Keep blocking after a front dash ends", "frontTail", 0, 0.8, 0.05, "s")
-
-	local timingTools = addSection(timingPage, "Tools")
-	addAction(timingTools, "Clear Logger", "Empty the timing log", "Clear", function()
-		table.clear(Claudius.timingLog)
-	end)
-	addAction(timingTools, "Clear Timings", "Forget every animation timing", "Clear", function()
-		table.clear(Claudius.timings)
-	end)
-	addTextCard(timingPage, "Timing", "Timing Logger", Claudius.timingLogText)
-	addTextCard(timingPage, "Timing", "Animation Timings", Claudius.timingText)
-
-	-- Visuals.
-	local visualsPage = addPage("Visuals", 4, content, sidebar)
-	local interface = addSection(visualsPage, "Interface")
-	addCycle(interface, "Accent Theme", "Recolors the whole menu. Right click any control to reset it", "uiTheme", UI.themeNames)
-	addKeybind(interface, "Menu Key", "Backspace restores RightShift", "keyMenu")
-	addSlider(interface, "Transparency", "0 is solid, higher shows more of the game behind the menu", "uiTransparency", 0, 0.9, 0.05)
-	addSlider(interface, "Menu Scale", "Shrink or grow the whole window", "uiScale", 0.7, 1.4, 0.05, "x")
-	addSwitch(interface, "Animated Background", "Drifting gradient, orbs and particles behind the menu", "animatedBg")
-	addSwitch(interface, "Toasts", "Slide-in notices for toggles, presets and learning", "toasts")
-	addSwitch(interface, "Status HUD", "FPS, ping and the list of features that are on", "hud")
-	addAction(interface, "Reset Window", "Center the window and restore its size", "Reset", Claudius.resetWindow)
-
-	local overlays = addSection(visualsPage, "Combat Overlays")
-	addSwitch(overlays, "Target Card", "Health, distance and what the nearest enemy is doing", "targetHud")
-	addSlider(overlays, "Target Range", "Only show enemies inside this distance", "targetRange", 20, 150, 5, " studs")
-	addSlider(overlays, "Dash Cooldown", "Assumed enemy dash cooldown, shown as no dash on the card", "dashCooldown", 1, 4, 0.1, "s")
-	addSwitch(overlays, "Combat Feed", "Live list of blocks, M1s, evasives and hits you take", "combatFeed")
-
-	local players = addSection(visualsPage, "Players")
-	addSwitch(players, "ESP", "Highlight every player, whitelisted ones show green", "esp")
-
-	local world = addSection(visualsPage, "World")
-	addSwitch(world, "Custom FOV", "Override field of view", "fovEnabled")
-	addSlider(world, "Field of View", "Degrees", "fov", 40, 120, 1, "°")
-	addSwitch(world, "No Shadows", "Turn global shadows off", "noShadows")
-	addSwitch(world, "No Screen Effects", "Turn off blur, bloom and color shifts so fights stay readable", "noEffects")
-
-	-- Whitelist.
-	local whitelistPage = addPage("Whitelist", 5, content, sidebar)
-	local friends = addSection(whitelistPage, "Friends")
-	addSwitch(friends, "Friend Check", "Skip Roblox friends", "friendCheck")
-
-	local playersCard = addSection(whitelistPage, "Players")
-	local function refreshWhitelist()
-		for _, child in ipairs(playersCard:GetChildren()) do
-			if child:IsA("GuiObject") and child.LayoutOrder > 1 then
-				child:Destroy()
-			end
-		end
-		orders[playersCard] = 1
-
-		local added = false
-		for _, player in ipairs(playersService:GetPlayers()) do
-			if player ~= localPlayer then
-				local key = "wl_" .. player.Name
-				if Settings[key] == nil then
-					Settings[key] = false
-				end
-
-				addSwitch(playersCard, player.Name, "Skipped by every feature", key)
-				added = true
-			end
-		end
-
-		if not added then
-			createRow(playersCard, "No other players")
-		end
-
-		refreshSearch()
-	end
-
-	refreshWhitelist()
-	connect(playersService.PlayerAdded, function()
-		task.delay(0.3, refreshWhitelist)
-	end)
-	connect(playersService.PlayerRemoving, function()
-		task.delay(0.3, refreshWhitelist)
-	end)
-
-	-- Misc.
-	local miscPage = addPage("Misc", 6, content, sidebar)
-	local presets = addSection(miscPage, "Presets")
-	addCycle(presets, "Slot", "Preset slot", "presetSlot", { "Slot 1", "Slot 2", "Slot 3" })
-	addAction(presets, "Save", "Store current settings", "Save", Claudius.savePreset)
-	addAction(presets, "Load", "Restore saved settings", "Load", Claudius.loadPreset)
-	addAction(presets, "Copy Config", "Copy the current settings as json", "Copy", function()
-		if setclipboard then
-			setclipboard(encodeSettings())
-			notify("Config copied to clipboard", "good")
-		else
-			notify("No clipboard access", "bad")
-		end
-	end)
-	addAction(presets, "Import Config", "Load settings pasted into Claudius/Import.json", "Import", Claudius.importConfig)
-	addSwitch(presets, "Auto-Save", "Keep settings between sessions, restored on launch", "autoSave")
-	addInfo(presets, "Status", function()
-		return presetStatus
-	end)
-
-	local safety = addSection(miscPage, "Safety")
-	addKeybind(safety, "Panic Key", "Turns every feature off and hides the menu", "keyPanic")
-	addAction(safety, "Disable All", "Turn every combat feature off at once", "Disable", Claudius.disableAll)
-
-	local session = addSection(miscPage, "Session")
-	addSwitch(session, "Anti-AFK", "Stops the idle kick while you stand still", "antiAfk")
-	addAction(session, "Rejoin", "Teleport back into this server", "Rejoin", Claudius.rejoin, true)
-
-	local data = addSection(miscPage, "Data")
-	addAction(data, "Reset Learned", "Clears timings, moves and learned animations", "Reset", function()
-		table.clear(moveData)
-		table.clear(learned.barrage)
-		table.clear(learned.shove)
-		table.clear(learned.uppercut)
-		table.clear(learned.back)
-		table.clear(learned.front)
-		table.clear(learned.left)
-		table.clear(learned.right)
-		table.clear(learned.m1)
-		table.clear(dashSpeeds)
-		notify("Learned data cleared", "dim")
-	end, true)
-	addAction(data, "Reset Settings", "Restore every setting to its default", "Reset", Claudius.resetSettings, true)
-	addAction(data, "Unload", "Remove Claudius", "Unload", function()
-		Claudius.detach()
-	end, true)
-
-	-- Debug.
-	local debugPage = addPage("Debug", 7, content, sidebar)
-	local tools = addSection(debugPage, "Tools")
-	addInfo(tools, "Input remote", function()
-		return getRemote() and "found" or "MISSING"
-	end)
-	addAction(tools, "Test M1", "Fire one M1", "Test", function()
-		clickM1("test")
-	end)
-	addAction(tools, "Test Block", "Hold F briefly", "Test", function()
-		pressBlock(0.5)
-	end)
-	addAction(tools, "Clear Log", "Empty the log", "Clear", function()
-		table.clear(logLines)
-	end)
-	addSwitch(tools, "Console Log", "Also print to the console", "debugConsole")
-	addTextCard(debugPage, "Debug", "Step Cost", Claudius.profilerText)
-	addTextCard(debugPage, "Debug", "Log", function()
-		return #logLines > 0 and table.concat(logLines, "\n", math.max(#logLines - 24, 1), #logLines) or "Nothing logged yet"
-	end)
-end
-
----Rebuild the character preview from the live character.
-function Claudius.refreshPreview()
-	local viewport = UI.preview
-	if not viewport or not viewport.Parent then
-		return
-	end
-
-	if UI.previewModel then
-		UI.previewModel:Destroy()
-		UI.previewModel = nil
-	end
-
-	local character = localPlayer.Character
-	if not character then
-		return
-	end
-
-	-- Some games lock their characters from cloning; open it for the copy only.
-	local archivable = character.Archivable
-	character.Archivable = true
-	local ok, clone = pcall(function()
-		return character:Clone()
-	end)
-	character.Archivable = archivable
-	if not ok or not clone then
-		return
-	end
-
-	for _, descendant in ipairs(clone:GetDescendants()) do
-		if descendant:IsA("BaseScript") or descendant:IsA("Humanoid") or descendant:IsA("Sound") then
-			descendant:Destroy()
-		elseif descendant:IsA("BasePart") then
-			descendant.Anchored = true
-		end
-	end
-
-	local root = clone:FindFirstChild("HumanoidRootPart")
-	if root and not clone.PrimaryPart then
-		clone.PrimaryPart = root
-	end
-
-	clone.Parent = viewport
-	clone:PivotTo(CFrame.new())
-	UI.previewModel = clone
-
-	-- Characters face -Z, so the camera sits on that side.
-	local boxCFrame, size = clone:GetBoundingBox()
-	local height = math.max(size.Y, 4)
-	UI.previewCamera.CFrame = CFrame.lookAt(boxCFrame.Position + Vector3.new(0, height * 0.05, -height * 1.6), boxCFrame.Position)
-end
-
----Spin the preview and refresh the live Home values.
----@param delta number
-function Claudius.updateHome(delta)
-	if activeTab ~= "Home" or not UI.open or not UI.homeReady then
-		return
-	end
-
-	if Settings.spinModel and UI.previewModel and UI.previewModel.Parent then
-		UI.angle = (UI.angle + delta * 0.9) % (math.pi * 2)
-		UI.previewModel:PivotTo(CFrame.Angles(0, UI.angle, 0))
-	end
-
-	UI.homeTick += delta
-	if UI.homeTick < 0.2 then
-		return
-	end
-
-	UI.homeTick = 0
-	for _, updater in ipairs(UI.homeUpdaters) do
-		pcall(updater)
-	end
-end
-
 ---Format seconds as m:ss or h:mm:ss.
 ---@param seconds number
 ---@return string
@@ -5297,272 +5154,318 @@ local function formatTime(seconds)
 	return string.format("%d:%02d", seconds // 60, seconds % 60)
 end
 
----Build the Home page: character, quick toggles, session stats and favorites.
----@param content Frame
----@param sidebar Frame
-local function buildHomePage(content, sidebar)
-	local homePage = addPage("Home", 0, content, sidebar)
-
-	-- Character card.
-	local profile = addSection(homePage, "Character")
-	local card = newInstance("Frame", {
-		Size = UDim2.new(1, 0, 0, 172),
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(profile),
-	}, profile)
-	table.insert(UI.sectionOf[profile].rows, { row = card, text = "character profile health server ping" })
-
-	local viewport = newInstance("ViewportFrame", {
-		Position = UDim2.fromOffset(12, 10),
-		Size = UDim2.fromOffset(132, 152),
-		BackgroundColor3 = COLORS.ink,
-		BackgroundTransparency = 0.3,
-		BorderSizePixel = 0,
-		Ambient = Color3.fromRGB(150, 150, 165),
-		LightColor = Color3.new(1, 1, 1),
-		LightDirection = Vector3.new(-0.3, -0.5, 1),
-	}, card)
-	corner(viewport, 10)
-	outline(viewport, 0.8)
-	UI.preview = viewport
-	UI.previewCamera = newInstance("Camera", { FieldOfView = 40 }, viewport)
-	viewport.CurrentCamera = UI.previewCamera
-
-	local info = newInstance("Frame", {
-		Position = UDim2.fromOffset(156, 10),
-		Size = UDim2.new(1, -168, 1, -20),
-		BackgroundTransparency = 1,
-	}, card)
-	newInstance("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 20),
-		BackgroundTransparency = 1,
-		Text = localPlayer.DisplayName,
-		TextColor3 = COLORS.text,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Font = Enum.Font.GothamBold,
-		TextSize = 16,
-	}, info)
-	newInstance("TextLabel", {
-		Position = UDim2.fromOffset(0, 22),
-		Size = UDim2.new(1, 0, 0, 14),
-		BackgroundTransparency = 1,
-		Text = string.format("@%s  •  %d days old", localPlayer.Name, localPlayer.AccountAge),
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Font = Enum.Font.Gotham,
-		TextSize = 11,
-	}, info)
-
-	local healthLabel = newInstance("TextLabel", {
-		Position = UDim2.fromOffset(0, 50),
-		Size = UDim2.new(1, 0, 0, 14),
-		BackgroundTransparency = 1,
-		Text = "Health",
-		TextColor3 = COLORS.text,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 11,
-	}, info)
-	local healthTrack = newInstance("Frame", {
-		Position = UDim2.fromOffset(0, 68),
-		Size = UDim2.new(1, 0, 0, 6),
-		BackgroundColor3 = COLORS.off,
-		BorderSizePixel = 0,
-	}, info)
-	corner(healthTrack, 3)
-	local healthFill = newInstance("Frame", {
-		Size = UDim2.fromScale(1, 1),
-		BackgroundColor3 = COLORS.good,
-		BorderSizePixel = 0,
-	}, healthTrack)
-	corner(healthFill, 3)
-
-	local serverLabel = newInstance("TextLabel", {
-		Position = UDim2.fromOffset(0, 88),
-		Size = UDim2.new(1, 0, 0, 14),
-		BackgroundTransparency = 1,
-		Text = "",
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.Gotham,
-		TextSize = 11,
-	}, info)
-	local pingLabel = newInstance("TextLabel", {
-		Position = UDim2.fromOffset(0, 104),
-		Size = UDim2.new(1, 0, 0, 14),
-		BackgroundTransparency = 1,
-		Text = "",
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.Gotham,
-		TextSize = 11,
-	}, info)
-
-	local refreshButton = newInstance("TextButton", {
-		AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.fromScale(0, 1),
-		Size = UDim2.fromOffset(104, 24),
-		Text = "Refresh model",
-		TextColor3 = COLORS.ink,
-		Font = Enum.Font.GothamBold,
-		TextSize = 11,
-		AutoButtonColor = false,
-	}, info)
-	themeBind(refreshButton, "BackgroundColor3")
-	corner(refreshButton, 6)
-	hover(refreshButton, function()
-		return COLORS.accent
-	end, 0.18)
-	connect(refreshButton.MouseButton1Click, function()
-		Claudius.refreshPreview()
-		notify("Preview refreshed", "dim")
-	end)
-
-	table.insert(UI.homeUpdaters, function()
-		local character = localPlayer.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		local health = humanoid and humanoid.Health or 0
-		local maxHealth = humanoid and humanoid.MaxHealth or 100
-		local alpha = math.clamp(health / math.max(maxHealth, 1), 0, 1)
-
-		healthLabel.Text = string.format("Health   %d / %d", math.floor(health + 0.5), math.floor(maxHealth + 0.5))
-		tween(healthFill, {
-			Size = UDim2.fromScale(alpha, 1),
-			BackgroundColor3 = alpha > 0.5 and COLORS.good or (alpha > 0.25 and COLORS.warn or COLORS.bad),
-		}, QUICK)
-		serverLabel.Text = string.format("Players   %d / %d", #playersService:GetPlayers(), playersService.MaxPlayers)
-		pingLabel.Text = string.format("Ping   %d ms", math.floor(getPing() + 0.5))
-	end)
-
-	addSwitch(profile, "Spin Preview", "Slowly rotate your character", "spinModel")
-
-	-- Quick toggles: one tap per combat feature.
-	local quick = addSection(homePage, "Quick Toggles")
-	local grid = newInstance("Frame", {
-		Size = UDim2.new(1, 0, 0, 0),
-		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(quick),
-	}, quick)
-	newInstance("UIPadding", {
-		PaddingTop = UDim.new(0, 4),
-		PaddingBottom = UDim.new(0, 10),
-		PaddingLeft = UDim.new(0, 12),
-		PaddingRight = UDim.new(0, 12),
-	}, grid)
-	newInstance("UIGridLayout", {
-		CellSize = UDim2.new(0.5, -3, 0, 28),
-		CellPadding = UDim2.fromOffset(6, 6),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-	}, grid)
-
-	local titles = {}
-	for index, bind in ipairs(TOGGLE_BINDS) do
-		table.insert(titles, bind.title:lower())
-
-		local chip = newInstance("TextButton", {
-			Text = bind.title,
-			Font = Enum.Font.GothamMedium,
-			TextSize = 11,
-			AutoButtonColor = false,
-			BackgroundColor3 = COLORS.off,
-			TextColor3 = COLORS.dim,
-			LayoutOrder = index,
-		}, grid)
-		corner(chip, 7)
-
-		local function restColor()
-			return Settings[bind.setting] == true and COLORS.accent or COLORS.off
-		end
-
-		local lastOn = nil
-		local function paint()
-			local on = Settings[bind.setting] == true
-			if on == lastOn then
-				return
-			end
-
-			lastOn = on
-			tween(chip, { BackgroundColor3 = restColor(), TextColor3 = on and COLORS.ink or COLORS.dim }, QUICK)
-		end
-
-		paint()
-		hover(chip, restColor, 0.1)
-		table.insert(UI.homeUpdaters, paint)
-		connect(chip.MouseButton1Click, function()
-			Settings[bind.setting] = not Settings[bind.setting]
-			local refresh = uiRefreshers[bind.setting]
-			if refresh then
-				refresh(true)
-			end
-
-			paint()
-			notify(bind.title .. (Settings[bind.setting] and " enabled" or " disabled"), Settings[bind.setting] and "good" or "dim")
-		end)
-	end
-	table.insert(UI.sectionOf[quick].rows, { row = grid, text = "quick toggles " .. table.concat(titles, " ") })
-	addAction(quick, "Disable All", "Turn every combat feature off", "Disable", Claudius.disableAll)
-
-	-- Session stats, fed by counters in the combat code.
-	local session = addSection(homePage, "Session")
+---Start the session counters over.
+function Claudius.resetStats()
 	local stats = Claudius.stats
-	addInfo(session, "Time", function()
-		return formatTime(os.clock() - stats.startedAt)
-	end)
-	addInfo(session, "Blocks pressed", function()
-		return tostring(stats.blocks)
-	end)
-	addInfo(session, "M1s sent", function()
-		return tostring(stats.m1s)
-	end)
-	addInfo(session, "Punishes sent", function()
-		return tostring(stats.punishes)
-	end)
-	addInfo(session, "Hits taken", function()
-		return string.format("%d  (%d dmg)", stats.hits, math.floor(stats.damage + 0.5))
-	end)
-	addAction(session, "Reset Stats", "Zero every counter and the timer", "Reset", function()
-		stats.startedAt = os.clock()
-		stats.blocks, stats.m1s, stats.punishes, stats.cancels, stats.stops, stats.hits, stats.damage = 0, 0, 0, 0, 0, 0, 0
-		notify("Session stats reset", "dim")
-	end, true)
+	stats.startedAt = os.clock()
+	stats.blocks, stats.m1s, stats.punishes, stats.cancels, stats.stops, stats.hits, stats.damage = 0, 0, 0, 0, 0, 0, 0
+	notify("Session stats reset", "dim")
+end
 
-	-- Favorites: any setting pinned with the diamond next to its title.
-	local favorites = addSection(homePage, "Favorites")
-	UI.refreshFavorites = function()
-		UI.favApplied = Settings.favorites
-		for _, child in ipairs(favorites:GetChildren()) do
-			if child:IsA("GuiObject") and child.LayoutOrder > 1 then
-				child:Destroy()
-			end
-		end
-		orders[favorites] = 1
-
-		local added = false
-		for key in Settings.favorites:gmatch("[^,]+") do
-			local maker = UI.makers[key]
-			if maker then
-				maker(favorites)
-				added = true
-			end
-		end
-
-		if not added then
-			createRow(favorites, "Nothing pinned yet", "Click the diamond next to any setting to pin it here")
-		end
-
-		refreshSection(UI.sectionOf[favorites])
+---Blocks against hits that still landed, as a percentage.
+---@return string
+function Claudius.blockRatio()
+	local stats = Claudius.stats
+	local total = stats.blocks + stats.hits
+	if total == 0 then
+		return "-"
 	end
-	UI.refreshFavorites()
 
-	connect(localPlayer.CharacterAdded, function()
-		task.delay(1.5, Claudius.refreshPreview)
+	return string.format("%d%%", math.floor(stats.blocks / total * 100 + 0.5))
+end
+
+-- Reaction rate sets for every feature that rolls a chance.
+Claudius.profiles = {
+	Human = { blockRate = 85, frontRate = 80, catchRate = 75, bdcRate = 75, punishRate = 70, shoveRate = 80, evasiveChance = 80, whiffRate = 70, pressureRate = 70, crowdRate = 75, consecChance = 85, dodgeRate = 85 },
+	Balanced = { blockRate = 95, frontRate = 95, catchRate = 90, bdcRate = 90, punishRate = 90, shoveRate = 95, evasiveChance = 95, whiffRate = 90, pressureRate = 90, crowdRate = 90, consecChance = 95, dodgeRate = 95 },
+	Max = { blockRate = 100, frontRate = 100, catchRate = 100, bdcRate = 100, punishRate = 100, shoveRate = 100, evasiveChance = 100, whiffRate = 100, pressureRate = 100, crowdRate = 100, consecChance = 100, dodgeRate = 100 },
+}
+
+---Apply one of the reaction rate sets and refresh the controls.
+---@param name string
+function Claudius.applyProfile(name)
+	local profile = Claudius.profiles[name]
+	if not profile then
+		return
+	end
+
+	for key, value in pairs(profile) do
+		Settings[key] = value
+	end
+
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, true)
+	end
+
+	notify(name .. " rates applied", "good")
+	log(name .. " rate profile applied")
+end
+
+---Copy the current settings as JSON; the Import button reads them back.
+function Claudius.exportConfig()
+	if not setclipboard then
+		notify("No clipboard access", "bad")
+		return
+	end
+
+	local ok = pcall(setclipboard, encodeSettings())
+	notify(ok and "Settings copied to clipboard" or "Copy failed", ok and "good" or "bad")
+end
+
+---Clear the timing tables and the timing log.
+function Claudius.clearTimings()
+	table.clear(Claudius.timings)
+	table.clear(Claudius.timingLog)
+	notify("Timings cleared", "dim")
+end
+
+---Start choosing or keeping the one opponent every feature reacts to.
+function Claudius.updateDuel()
+	local duel = Claudius.duel
+	if not Settings.duelFocus then
+		duel.target = nil
+		return
+	end
+
+	local myCharacter, myRoot = getMe()
+	if not myRoot then
+		return
+	end
+
+	-- Stay on the same opponent until they die, leave or get far away.
+	local current = duel.target
+	if current then
+		local root = current:FindFirstChild("HumanoidRootPart")
+		local humanoid = current:FindFirstChildOfClass("Humanoid")
+		if current.Parent and root and humanoid and humanoid.Health > 0 and (root.Position - myRoot.Position).Magnitude <= Settings.duelRange * 1.4 then
+			return
+		end
+
+		duel.target = nil
+	end
+
+	local container = workspace:FindFirstChild("Live") or workspace
+	local best, bestDistance = nil, Settings.duelRange
+	for _, character in ipairs(container:GetChildren()) do
+		if character == myCharacter or not character:IsA("Model") then
+			continue
+		end
+
+		local root = character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if not (root and humanoid and humanoid.Health > 0) then
+			continue
+		end
+
+		-- The whitelist and friends still never count as an opponent.
+		local player = playersService:GetPlayerFromCharacter(character)
+		if player and (Settings["wl_" .. player.Name] or (Settings.friendCheck and isFriend(character))) then
+			continue
+		end
+
+		local distance = (root.Position - myRoot.Position).Magnitude
+		if distance < bestDistance then
+			best, bestDistance = character, distance
+		end
+	end
+
+	if best then
+		duel.target = best
+		Claudius.feed("Duel: " .. best.Name, COLORS.accent)
+	end
+end
+
+---Count damage we deal, knockouts, deaths and the streak.
+function Claudius.updateMatch()
+	if not Settings.matchTrack then
+		return
+	end
+
+	local match = Claudius.match
+	local now = os.clock()
+	local myCharacter, myRoot, myHumanoid = getMe()
+
+	if myHumanoid then
+		if myHumanoid.Health <= 0 and match.alive then
+			match.alive = false
+			match.deaths += 1
+			match.streak = 0
+			Claudius.feed("Down", COLORS.bad)
+			if Settings.koPopup then
+				Bot.popup("DOWN", COLORS.bad, 0.3)
+			end
+		elseif myHumanoid.Health > 0 then
+			match.alive = true
+		end
+	end
+
+	if not myRoot then
+		return
+	end
+
+	-- Our own M1s count from the script and from the player's real clicks.
+	local ownM1 = math.max(Bot.selfLastM1 or 0, Claudius.lastM1At or 0)
+	local container = workspace:FindFirstChild("Live") or workspace
+	for _, character in ipairs(container:GetChildren()) do
+		if character == myCharacter or not character:IsA("Model") then
+			continue
+		end
+
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if not humanoid then
+			continue
+		end
+
+		local previous = match.health[humanoid]
+		match.health[humanoid] = humanoid.Health
+		if not previous or humanoid.Health >= previous - 0.01 then
+			continue
+		end
+
+		local root = character:FindFirstChild("HumanoidRootPart")
+		local distance = root and (root.Position - myRoot.Position).Magnitude or math.huge
+		if distance <= 16 and now - ownM1 < 0.6 then
+			match.dealt += previous - humanoid.Health
+			match.landed += 1
+		end
+
+		if humanoid.Health <= 0 and previous > 0 and distance <= 40 and now - ownM1 < 4 then
+			match.kos += 1
+			match.streak += 1
+			match.best = math.max(match.best, match.streak)
+			Claudius.feed(string.format("KO  %s  x%d", character.Name, match.streak), COLORS.good)
+			if Settings.koPopup then
+				Bot.popup(string.format("KO  x%d", match.streak), COLORS.good, 0.3)
+			end
+		end
+	end
+end
+
+---Start the match tally over.
+function Claudius.resetMatch()
+	local match = Claudius.match
+	match.dealt, match.landed, match.kos, match.deaths, match.streak, match.best = 0, 0, 0, 0, 0, 0
+	notify("Match reset", "dim")
+end
+
+---Landed M1s against M1s sent, as a percentage.
+---@return string
+function Claudius.accuracy()
+	local sent = Claudius.stats.m1s
+	if sent == 0 then
+		return "-"
+	end
+
+	return string.format("%d%%", math.min(100, math.floor(Claudius.match.landed / sent * 100 + 0.5)))
+end
+
+---Kills against deaths.
+---@return string
+function Claudius.killDeath()
+	local match = Claudius.match
+	return string.format("%d / %d  (best streak %d)", match.kos, match.deaths, match.best)
+end
+
+-- Readable names for what the scout counts.
+Claudius.scoutNames = { ATTACK = "M1", BARRAGE = "Consec", UPPERCUT = "Uppercut", SHOVE = "Shove", BACK = "Back dash", FRONT = "Front dash", LEFT = "Side dash", RIGHT = "Side dash" }
+
+---Count one move or dash an opponent used.
+---@param root BasePart
+---@param kind string
+function Claudius.scoutNote(root, kind)
+	if not Settings.scout then
+		return
+	end
+
+	local record = Claudius.scout[root]
+	if not record then
+		record = { total = 0, kinds = {} }
+		Claudius.scout[root] = record
+	end
+
+	local name = Claudius.scoutNames[kind] or kind:lower()
+	record.kinds[name] = (record.kinds[name] or 0) + 1
+	record.total += 1
+end
+
+---What the duel target, or the closest opponent, has been doing.
+---@return string
+function Claudius.scoutText()
+	local _, myRoot = getMe()
+	if not myRoot then
+		return "No character"
+	end
+
+	local focus = Claudius.duel.target and Claudius.duel.target:FindFirstChild("HumanoidRootPart")
+	local root = focus or Claudius.pickTarget(myRoot, 80)
+	if not root then
+		return "No opponent in range"
+	end
+
+	local record = Claudius.scout[root]
+	if not record or record.total == 0 then
+		return root.Parent.Name .. "\nNothing seen yet"
+	end
+
+	local rows = {}
+	for name, count in pairs(record.kinds) do
+		table.insert(rows, { name = name, count = count })
+	end
+
+	table.sort(rows, function(a, b)
+		return a.count > b.count
 	end)
 
-	UI.homeReady = true
-	Claudius.refreshPreview()
+	local lines = { string.format("%s   %d moves", root.Parent.Name, record.total) }
+	for _, row in ipairs(rows) do
+		table.insert(lines, string.format("%-11s %3d   %d%%", row.name, row.count, math.floor(row.count / record.total * 100 + 0.5)))
+	end
+
+	return table.concat(lines, "\n")
+end
+
+-- Whole setups for competitive play: the toggles to flip and the reaction rates to use.
+Claudius.loadouts = {
+	Ranked = {
+		profile = "Max",
+		autoBlock = true, frontBlock = true, consecBlock = true, wakeupBlock = true, adaptiveBlock = true,
+		punishBlock = true, catchEnabled = true, bdcCatch = true, shoveM1 = true,
+		duelFocus = true, matchTrack = true, scout = true,
+	},
+	Defense = {
+		profile = "Max",
+		autoBlock = true, frontBlock = true, consecBlock = true, wakeupBlock = true, adaptiveBlock = true,
+		punishBlock = false, catchEnabled = false, bdcCatch = false, shoveM1 = false,
+		duelFocus = true, matchTrack = true, scout = true,
+	},
+}
+
+---Apply a loadout: flip its toggles and set its reaction rates.
+---@param name string
+function Claudius.applyLoadout(name)
+	local loadout = Claudius.loadouts[name]
+	if not loadout then
+		return
+	end
+
+	for key, value in pairs(loadout) do
+		if key ~= "profile" then
+			Settings[key] = value
+		end
+	end
+
+	if loadout.profile then
+		for key, value in pairs(Claudius.profiles[loadout.profile]) do
+			Settings[key] = value
+		end
+	end
+
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, true)
+	end
+
+	notify(name .. " loadout applied", "good")
+	log(name .. " loadout applied")
 end
 
 ---Build the whole Claudius window.
@@ -5899,9 +5802,6 @@ function Claudius.buildGui()
 	addKeybind(block, "Toggle Key", "Backspace clears it", "keyAutoBlock")
 	addSwitch(block, "Lock Target", "Turn at the attacker while blocking, off leaves your aim alone", "blockFace")
 	addSlider(block, "Auto Block Rate", "100% blocks everything on time, lower misses more", "blockRate", 0, 100, 5, "%")
-	addAction(block, "Whitelist", "Skip friends and chosen players", "Open", function()
-		selectTab("Whitelist")
-	end)
 
 	block = addSection(combat, "Front Dash Block")
 	addSwitch(block, "Front Dash Block", "Block bullet dashes aimed at you, M1 as they land", "frontBlock")
@@ -5971,6 +5871,27 @@ function Claudius.buildGui()
 		return learning == "shove" and "waiting..." or (countLearned("shove") .. " ids")
 	end)
 
+	local whiff = addSection(combat, "Whiff Punish")
+	addSwitch(whiff, "Whiff Punish", "M1 the moment a move ends without landing on you", "whiffPunish")
+	addKeybind(whiff, "Toggle Key", "Backspace clears it", "keyWhiffPunish")
+	addSlider(whiff, "Whiff Punish Rate", "100% punishes every whiff, lower misses more", "whiffRate", 0, 100, 5, "%")
+
+	local clutchSection = addSection(combat, "Clutch Mode")
+	addSwitch(clutchSection, "Clutch Mode", "At low health every rate goes to 100% and nothing reacts late", "clutch")
+	addKeybind(clutchSection, "Toggle Key", "Backspace clears it", "keyClutch")
+	addSlider(clutchSection, "Clutch Below", "Turns on at this health", "clutchHp", 10, 60, 5, "%")
+
+	local pressureSection = addSection(combat, "Ragdoll Pressure")
+	addSwitch(pressureSection, "Ragdoll Pressure", "M1 the nearest enemy while they are knocked down in reach", "pressure")
+	addKeybind(pressureSection, "Toggle Key", "Backspace clears it", "keyPressure")
+	addSlider(pressureSection, "Pressure Rate", "100% keeps every combo going, lower drops more", "pressureRate", 0, 100, 5, "%")
+
+	local crowdSection = addSection(combat, "Crowd Escape")
+	addSwitch(crowdSection, "Crowd Escape", "Dash out when several enemies swing at you at once", "crowdEscape")
+	addKeybind(crowdSection, "Toggle Key", "Backspace clears it", "keyCrowd")
+	addSlider(crowdSection, "Enemies Needed", "Swinging at you at the same time", "crowdCount", 2, 4, 1, "")
+	addSlider(crowdSection, "Crowd Escape Rate", "100% escapes every time, lower misses more", "crowdRate", 0, 100, 5, "%")
+
 	local survival = addSection(combat, "Survival")
 	addSwitch(survival, "Wakeup Block", "Hold block as you get up from a knockdown with an enemy close", "wakeupBlock")
 	addSlider(survival, "Wakeup Hold", "How long that block is held", "wakeupTime", 0.2, 1, 0.05, "s")
@@ -5987,6 +5908,7 @@ function Claudius.buildGui()
 	addKeybind(aggro, "Toggle Key", "Backspace clears it", "keyGapClose")
 	addSlider(aggro, "Gap Min", "Dash only when they are at least this far", "gapMin", 8, 30, 1, " studs")
 	addSlider(aggro, "Gap Max", "Look for targets out to this distance", "gapMax", 20, 80, 1, " studs")
+	addSwitch(aggro, "Only On Their Cooldown", "Dash in only while their dash is down, so they cannot dash out", "gapCooldown")
 
 	local lock = addSection(combat, "Lock-On")
 	addSwitch(lock, "Lock-On", "Keep your character facing the closest enemy", "lockOn")
@@ -6001,6 +5923,132 @@ function Claudius.buildGui()
 	addCycle(dodge, "Dash Direction", "Where the dodge goes", "dodgeDirection", { "Back", "Left", "Right" })
 	addSlider(dodge, "Dodge Range", "Only dodge when they start this close", "dodgeRange", 6, 30, 1, " studs")
 	addSlider(dodge, "Dodge Rate", "100% dodges every time, lower misses more", "dodgeRate", 0, 100, 5, "%")
+
+	-- Competitive: duel focus, loadouts, match tally and scouting.
+	do
+		local duel = addSection(combat, "Duel Focus")
+		addSwitch(duel, "Duel Focus", "Only react to one opponent, so bystanders never trigger anything", "duelFocus")
+		addKeybind(duel, "Toggle Key", "Backspace clears it", "keyDuelFocus")
+		addSlider(duel, "Duel Range", "How close someone must be to become the opponent", "duelRange", 20, 120, 5, " studs")
+		addInfo(duel, "Opponent", function()
+			local target = Claudius.duel.target
+			return target and target.Name or "-"
+		end)
+		addAction(duel, "Pick Again", "Choose the nearest opponent now", "Pick", function()
+			Claudius.duel.target = nil
+		end)
+
+		local loadouts = addSection(combat, "Competitive Loadouts")
+		addAction(loadouts, "Ranked", "Everything on, Max rates, duel focus", "Apply", function()
+			Claudius.applyLoadout("Ranked")
+		end)
+		addAction(loadouts, "Defense Only", "Blocks only, no M1 catches, duel focus", "Apply", function()
+			Claudius.applyLoadout("Defense")
+		end)
+
+		local match = addSection(combat, "Match")
+		addSwitch(match, "Track Match", "Count damage, knockouts, deaths and streaks", "matchTrack")
+		addSwitch(match, "KO Popups", "Show KO and DOWN on screen", "koPopup")
+		addInfo(match, "Knockouts / Downs", Claudius.killDeath)
+		addInfo(match, "Current Streak", function()
+			return Claudius.match.streak
+		end)
+		addInfo(match, "Damage Dealt", function()
+			return math.floor(Claudius.match.dealt + 0.5)
+		end)
+		addInfo(match, "M1 Accuracy", Claudius.accuracy)
+		addAction(match, "Reset Match", "Start the tally over", "Reset", Claudius.resetMatch)
+
+		local scout = addSection(combat, "Scout")
+		addSwitch(scout, "Scout Opponents", "Count what each opponent throws", "scout")
+		addTextCard(combat, "Combat", "Opponent Habits", Claudius.scoutText)
+	end
+
+	-- Whitelist: players every feature ignores.
+	do
+		local whitelist = addSection(combat, "Whitelist")
+		addSwitch(whitelist, "Skip Friends", "Features ignore your Roblox friends", "friendCheck")
+
+		local function rebuildRoster()
+			for _, child in ipairs(whitelist:GetChildren()) do
+				if child:IsA("Frame") then
+					child:Destroy()
+				end
+			end
+
+			local any = false
+			for _, player in ipairs(playersService:GetPlayers()) do
+				if player ~= localPlayer then
+					any = true
+					local key = "wl_" .. player.Name
+					if Settings[key] == nil then
+						Settings[key] = false
+						UI.defaults[key] = false
+					end
+
+					addSwitch(whitelist, player.DisplayName, "@" .. player.Name .. "  •  every feature ignores them", key)
+				end
+			end
+
+			if not any then
+				createRow(whitelist, "No other players", "The list updates when someone joins")
+			end
+		end
+
+		rebuildRoster()
+		connect(playersService.PlayerAdded, function()
+			task.delay(0.5, rebuildRoster)
+		end)
+		connect(playersService.PlayerRemoving, function()
+			task.delay(0.1, rebuildRoster)
+		end)
+	end
+
+	-- Reaction profiles: one tap sets every hit chance.
+	do
+		local profiles = addSection(combat, "Reaction Profiles")
+		addAction(profiles, "Human", "Rates around 70 to 85, misses like a player", "Apply", function()
+			Claudius.applyProfile("Human")
+		end)
+		addAction(profiles, "Balanced", "Rates around 90 to 95", "Apply", function()
+			Claudius.applyProfile("Balanced")
+		end)
+		addAction(profiles, "Max", "Every rate at 100", "Apply", function()
+			Claudius.applyProfile("Max")
+		end)
+	end
+
+	-- Session numbers.
+	do
+		local session = addSection(combat, "Session")
+		addInfo(session, "Uptime", function()
+			return formatTime(os.clock() - Claudius.stats.startedAt)
+		end)
+		addInfo(session, "Blocks", function()
+			return Claudius.stats.blocks
+		end)
+		addInfo(session, "M1s Sent", function()
+			return Claudius.stats.m1s
+		end)
+		addInfo(session, "Punishes", function()
+			return Claudius.stats.punishes
+		end)
+		addInfo(session, "Hits Taken", function()
+			return string.format("%d  (%d dmg)", Claudius.stats.hits, math.floor(Claudius.stats.damage + 0.5))
+		end)
+		addInfo(session, "Block Ratio", Claudius.blockRatio)
+		addAction(session, "Reset Stats", "Start the counters over", "Reset", Claudius.resetStats)
+	end
+
+	-- Safety and config.
+	do
+		local safety = addSection(combat, "Safety And Config")
+		addKeybind(safety, "Panic Key", "Turns everything off and hides the menu, Backspace clears it", "keyPanic")
+		addAction(safety, "All Off", "Turn every combat feature off", "Off", Claudius.disableAll, true)
+		addAction(safety, "Copy Settings", "Copy the settings as JSON", "Copy", Claudius.exportConfig)
+		addAction(safety, "Import Settings", "Read Claudius/Import.json", "Import", Claudius.importConfig)
+		addAction(safety, "Reset Settings", "Every setting back to its default", "Reset", Claudius.resetSettings, true)
+	end
 
 	-- Dashes.
 	local dashPage = addPage("Dashes", 2, content, sidebar)
@@ -6045,8 +6093,16 @@ function Claudius.buildGui()
 	addSwitch(counters, "Counter Bait", "No M1 into a counter", "counterBait")
 	addSwitch(counters, "Counter Punish", "M1 when a counter ends", "counterPunish")
 
-	buildSecondaryPages(content, sidebar)
-	buildHomePage(content, sidebar)
+	addInfo(back, "Cancels Caught", function()
+		return Claudius.stats.cancels
+	end)
+
+	-- What the script has seen and measured.
+	addTextCard(dashPage, "Dashes", "Animations Seen", Claudius.timingText)
+	addTextCard(dashPage, "Dashes", "Timing Log", Claudius.timingLogText)
+	local timing = addSection(dashPage, "Timing Tools")
+	addAction(timing, "Clear Timings", "Forget seen animations and the log", "Clear", Claudius.clearTimings)
+	addSwitch(timing, "Debug Console", "Also print log lines to the console", "debugConsole")
 
 	-- Small round button that brings the window back, mostly for touch.
 	launcher = newInstance("TextButton", {
@@ -6127,7 +6183,7 @@ function Claudius.buildGui()
 		}, UI.hud)
 	end
 
-	selectTab("Home", true)
+	selectTab("Combat", true)
 	for name, button in pairs(tabButtons) do
 		connect(button.MouseButton1Click, function()
 			selectTab(name)
@@ -6500,6 +6556,11 @@ function Claudius.updateAggro()
 		return
 	end
 
+	-- Dash in only while their dash is down, so they cannot dash out of it.
+	if Settings.gapCooldown and now - (Claudius.dashSeen[target] or -9) >= Settings.dashCooldown then
+		return
+	end
+
 	local remote = getRemote()
 	if not remote then
 		return
@@ -6617,6 +6678,8 @@ end
 ---Per frame steps in the order they must run.
 local STEPS = {
 	"updateLag",
+	"updateDuel",
+	"updateMatch",
 	"scanOwn",
 	"scanEnemies",
 	"updateThreats",
@@ -6626,6 +6689,8 @@ local STEPS = {
 	"updateEvasive",
 	"updateUppercutMacro",
 	"updateWakeup",
+	"updateCrowd",
+	"updatePressure",
 	"updateBlockController",
 	"resyncBlock",
 	"updateCounterBait",
